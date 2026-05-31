@@ -3,46 +3,83 @@ import json
 import uuid
 import base64
 import requests
-from flask import Flask, request, jsonify, redirect as flask_redirect
+from flask import Flask, request, jsonify, redirect as flask_redirect, Response
 
 app = Flask(__name__)
 
 # ─── Config ───
-IMGBB_KEY = os.environ.get("IMGBB_KEY", "4926d1f11c87db62e477e3c2b75c4b6e")
+from PIL import Image, ImageDraw, ImageFont
+import io
+
 BLOB_TOKEN = os.environ.get("BLOB_READ_WRITE_TOKEN", "")
+BLOB_STORE_ID = os.environ.get("BLOB_STORE_ID", "")
 BLOB_API = "https://blob.vercel-storage.com"
 
-# ─── Storage ───
-def save_data(key, data):
-    """Save entry to Vercel Blob or fallback to in-memory."""
-    if BLOB_TOKEN:
-        try:
-            path = f"vesper-af/{key}.json"
-            url = f"{BLOB_API}/{path}"
-            headers = {
-                "Authorization": f"Bearer {BLOB_TOKEN}",
-                "Content-Type": "application/json",
-                "x-vercel-blob-cache-control": "public, max-age=31536000"
-            }
-            r = requests.put(url, data=json.dumps(data), headers=headers)
-            return r.status_code == 200
-        except Exception as e:
-            print(f"Blob save error: {e}")
-    # Fallback: in-memory (lost on cold start)
-    return False
+# ─── Helpers ───
+def make_token(data):
+    """Encode entry data into a short URL-safe token."""
+    raw = json.dumps(data, separators=(',', ':')).encode()
+    return base64.urlsafe_b64encode(raw).rstrip(b'=').decode()
 
-def load_data(key):
-    """Read entry from Vercel Blob or fallback in-memory."""
-    if BLOB_TOKEN:
-        try:
-            path = f"vesper-af/{key}.json"
-            url = f"{BLOB_API}/{path}"
-            headers = {"Authorization": f"Bearer {BLOB_TOKEN}"}
-            r = requests.get(url, headers=headers)
-            if r.status_code == 200:
-                return r.json()
-        except Exception as e:
-            print(f"Blob load error: {e}")
+def decode_token(token):
+    """Decode token back to entry data."""
+    try:
+        # Pad for base64
+        padded = token + '=' * (4 - len(token) % 4) if len(token) % 4 else token
+        raw = base64.urlsafe_b64decode(padded)
+        return json.loads(raw)
+    except Exception:
+        return None
+
+def add_overlay(img_bytes):
+    """Add a fake play button overlay to the image."""
+    try:
+        img = Image.open(io.BytesIO(img_bytes)).convert("RGBA")
+        width, height = img.size
+        
+        # Draw Play Button
+        overlay = Image.new("RGBA", img.size, (0,0,0,0))
+        draw = ImageDraw.Draw(overlay)
+        
+        # Circle background
+        circle_radius = min(width, height) // 6
+        circle_center = (width // 2, height // 2)
+        draw.ellipse([
+            (circle_center[0] - circle_radius, circle_center[1] - circle_radius),
+            (circle_center[0] + circle_radius, circle_center[1] + circle_radius)
+        ], fill=(0, 0, 0, 160))
+        
+        # Triangle (Play sign)
+        tri_size = circle_radius // 2
+        p1 = (circle_center[0] - tri_size // 2, circle_center[1] - tri_size)
+        p2 = (circle_center[0] - tri_size // 2, circle_center[1] + tri_size)
+        p3 = (circle_center[0] + tri_size, circle_center[1])
+        draw.polygon([p1, p2, p3], fill=(255, 255, 255, 255))
+        
+        out = Image.alpha_composite(img, overlay).convert("RGB")
+        img_io = io.BytesIO()
+        out.save(img_io, format='JPEG', quality=85)
+        return img_io.getvalue()
+    except Exception as e:
+        print(f"Overlay error: {e}")
+        return img_bytes
+
+def upload_img_to_blob(img_data_raw, img_ext, entry_id):
+    """Upload image to Vercel Blob, return public URL or None."""
+    if not (BLOB_TOKEN and BLOB_STORE_ID):
+        return None
+    try:
+        path = f"vesper-af/images/{entry_id}.{img_ext}"
+        url = f"{BLOB_API}/v1/stores/{BLOB_STORE_ID}/files/{path}"
+        headers = {
+            "Authorization": f"Bearer {BLOB_TOKEN}",
+            "Content-Type": "application/octet-stream",
+        }
+        r = requests.put(url, data=img_data_raw, headers=headers, timeout=30)
+        if r.status_code == 200:
+            return r.json().get("url")
+    except Exception as e:
+        print(f"Blob upload error: {e}")
     return None
 
 # ─── HTML Admin Page ───
@@ -93,11 +130,14 @@ ADMIN_HTML = """<!DOCTYPE html>
             class="w-full px-4 py-3 bg-slate-50 border rounded-xl text-sm">
         </div>
       </div>
-      <div>
-        <label class="block text-xs font-semibold text-slate-400 uppercase mb-1">Gambar Clickbait</label>
-        <input type="file" name="image" id="image" accept="image/*" required
-          class="w-full text-sm text-slate-500 file:mr-4 file:py-2 file:px-4 file:rounded-xl file:border-0 file:bg-vesper-600 file:text-white file:font-bold file:cursor-pointer hover:file:bg-vesper-700">
-      </div>
+        <div>
+          <label class="block text-xs font-semibold text-slate-400 uppercase mb-1">Gambar Clickbait</label>
+          <div class="relative">
+            <input type="file" name="image" id="image" accept="image/*" required
+              class="w-full text-sm text-slate-500 file:mr-4 file:py-2 file:px-4 file:rounded-xl file:border-0 file:bg-vesper-600 file:text-white file:font-bold file:cursor-pointer hover:file:bg-vesper-700">
+            <p class="text-[10px] text-vesper-600 font-bold mt-1">⚡ Auto Play Button Overlay Active</p>
+          </div>
+        </div>
       <button type="submit" id="submitBtn"
         class="w-full bg-vesper-600 hover:bg-vesper-700 active:scale-[0.98] text-white font-bold py-3.5 rounded-xl transition-all text-sm">
         ✦ Generate Link Affiliate
@@ -112,7 +152,7 @@ ADMIN_HTML = """<!DOCTYPE html>
         <button onclick="copyLink()"
           class="bg-emerald-600 active:scale-95 text-white px-4 rounded-lg text-sm font-bold shrink-0 transition-all">Copy</button>
       </div>
-      <p class="text-xs text-slate-400 mt-2">Share link ini ke FB/IG/WA. Preview palsu muncul, pas diklik → ke Shopee.</p>
+      <p class="text-xs text-slate-400 mt-2">Share link ini ke FB/IG/WA. Preview palsu muncul, pas diklik -> ke Shopee.</p>
     </div>
   </div>
 </div>
@@ -193,62 +233,81 @@ def create():
             return jsonify({"error": "Gambar wajib diupload"}), 400
 
         entry_id = uuid.uuid4().hex[:8]
+        # Process image with overlay first
+        img_data_raw = add_overlay(img_file.read())
+        img_ext = 'jpg'
 
-        # Upload image ke imgbb
-        img_b64 = base64.b64encode(img_file.read()).decode()
-        img_resp = requests.post(
-            f"https://api.imgbb.com/1/upload?key={IMGBB_KEY}",
-            data={"image": img_b64},
-            timeout=30
-        )
+        # Upload image ke Vercel Blob
+        img_url = upload_img_to_blob(img_data_raw, img_ext, entry_id)
 
-        if img_resp.status_code != 200:
-            return jsonify({"error": "Gagal upload gambar ke imgbb"}), 502
+        # Fallback: base64 inline kalo blob gagal
+        if not img_url:
+            img_b64 = base64.b64encode(img_data_raw).decode()
+            img_url = f"data:image/{img_ext};base64,{img_b64}"
 
-        img_url = img_resp.json()["data"]["url"]
-
-        # Simpan data
+        # Semua data di-encode ke token URL — ZERO persistent storage
         entry = {
-            "id": entry_id,
-            "title": title,
-            "description": description,
-            "img": img_url,
-            "dest": shopee_link
+            "t": title,
+            "d": description,
+            "i": img_url,
+            "s": shopee_link
         }
-
-        saved = save_data(entry_id, entry)
-        if not saved:
-            # Fallback in-memory via app config
-            app.config.setdefault('_redirects', {})[entry_id] = entry
+        token = make_token(entry)
 
         base_url = request.host_url.rstrip('/')
-        redirect_url = f"{base_url}go/{entry_id}"
+        redirect_url = f"{base_url}/go/{token}"
 
-        return jsonify({"url": redirect_url, "id": entry_id})
+        return jsonify({"url": redirect_url, "id": entry_id[:4]})
 
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
-@app.route('/go/<entry_id>')
-def go(entry_id):
-    entry = load_data(entry_id)
+@app.route('/go/<token>')
+def go(token):
+    entry = decode_token(token)
     if not entry:
-        entry = app.config.get('_redirects', {}).get(entry_id)
-    if not entry:
-        return "❌ Link tidak ditemukan atau sudah kadaluarsa.", 404
+        return "❌ Link tidak valid atau rusak.", 400
+
+    title = entry.get("t", "VESPER")
+    desc = entry.get("d", "Facebook.com")
+    img = entry.get("i", "")
+    dest = entry.get("s", "")
 
     ua = request.headers.get('User-Agent', '')
 
-    # Deteksi klik dari FB in-app browser → redirect langsung
-    if 'FBAN' in ua or 'FBAV' in ua or 'FB_IAB' in ua:
-        return flask_redirect(entry['dest'], code=302)
+    # Deteksi social media crawler — jangan redirect
+    CRAWLERS = ['facebookexternalhit', 'Facebot', 'Twitterbot', 'LinkedInBot',
+                 'WhatsApp', 'TelegramBot', 'Slack', 'Discordbot', 'Pinterest']
+    is_crawler = any(c.lower() in ua.lower() for c in CRAWLERS)
 
-    # Selain itu: tampilkan OG preview + redirect 1.5 detik
-    title = entry['title']
-    desc = entry['description']
-    img = entry['img']
-    dest = entry['dest']
+    # FB in-app browser → redirect langsung
+    if not is_crawler and ('FBAN' in ua or 'FBAV' in ua or 'FB_IAB' in ua):
+        return flask_redirect(dest, code=302)
 
+    if is_crawler:
+        html = f'''<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="referrer" content="no-referrer">
+<meta property="og:type" content="website">
+<meta property="og:title" content="{title}">
+<meta property="og:description" content="{desc}">
+<meta property="og:image" content="{img}">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<title>{title}</title>
+</head>
+<body style="background:#f0f2f5;margin:0;display:flex;justify-content:center;align-items:center;height:100vh;font-family:sans-serif">
+<div style="text-align:center;max-width:400px;padding:20px">
+<img src="{img}" style="width:100%;border-radius:12px;">
+<p style="color:#666;margin-top:16px;font-size:14px">{title}</p>
+</div>
+</body>
+</html>'''
+        return html
+
+    # Browser biasa: preview + redirect 2 detik
     html = f'''<!DOCTYPE html>
 <html lang="id">
 <head>
@@ -267,20 +326,13 @@ def go(entry_id):
 <body style="background:#f0f2f5;margin:0;display:flex;justify-content:center;align-items:center;height:100vh;font-family:sans-serif">
 <div style="text-align:center;max-width:400px;padding:20px">
 <img src="{img}" style="width:100%;border-radius:12px;box-shadow:0 4px 20px rgba(0,0,0,0.1)">
-<p style="color:#666;margin-top:16px;font-size:14px">Memuat konten...</p>
+<p style="color:#666;margin-top:16px;font-size:14px">{title}</p>
 </div>
 </body>
 </html>'''
     return html
 
-@app.route('/list')
-def list_entries():
-    """Helper: show stored entry IDs (for debugging)."""
-    entries = list((app.config.get('_redirects') or {}).keys())
-    return jsonify({"entries": entries, "storage": "blob" if BLOB_TOKEN else "memory"})
-
 # ─── Vercel entry point ───
-# Vercel Python runtime auto-detects Flask 'app' variable
 
 if __name__ == '__main__':
     port = int(os.environ.get("PORT", 5000))
